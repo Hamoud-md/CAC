@@ -6,13 +6,16 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import urlopen
 import time
 
 LIVE = Path('/home/bouye/apps/cac-main')
 PROJECT = 'cac-main'
 REPOSITORY = 'Hamoud-md/CAC'
+CLOUDINARY_CONFIG = Path('/etc/cac-deploy/cloudinary.yml')
+CLOUDINARY_SOURCE = '/etc/cac-deploy/cloudinary-url'
+CLOUDINARY_TARGET = '/run/secrets/cac-cloudinary-url'
 
 
 def call(args, capture=False, env=None):
@@ -31,6 +34,10 @@ def preflight(sha):
     env = dict(os.environ, CAC_RELEASE_SHA=sha, COMPOSE_PARALLEL_LIMIT='1')
     command = ['docker', 'compose', '--project-name', PROJECT, '--env-file',
                '.env.production', '-f', 'docker-compose.live.yml']
+    if CLOUDINARY_CONFIG.is_file():
+        if CLOUDINARY_CONFIG.is_symlink() or CLOUDINARY_CONFIG.stat().st_uid != 0:
+            raise RuntimeError('Expected a root-owned CAC Cloudinary configuration')
+        command.extend(['-f', str(CLOUDINARY_CONFIG)])
     config = json.loads(call(command + ['config', '--format', 'json'], True, env))
     app = config['services']['app']
     url = urlsplit(app['environment']['DATABASE_URL'])
@@ -43,9 +50,20 @@ def preflight(sha):
     if app.get('container_name') != 'cac-main-app' or app['image'] != f'cac-main-app:{sha}':
         raise RuntimeError('CAC application identity mismatch')
     mounts = app.get('volumes', [])
-    if len(mounts) != 1 or mounts[0]['type'] != 'volume' or mounts[0]['target'] != '/app/public/media':
+    media = [mount for mount in mounts if mount['target'] == '/app/public/media']
+    if len(media) != 1 or media[0]['type'] != 'volume':
         raise RuntimeError('Unexpected application mounts')
-    volume = config['volumes'][mounts[0]['source']]['name']
+    allowed = 2 if CLOUDINARY_CONFIG.is_file() else 1
+    if len(mounts) != allowed:
+        raise RuntimeError('Unexpected application mounts')
+    if allowed == 2:
+        cloud = [mount for mount in mounts if mount['target'] == CLOUDINARY_TARGET]
+        if (len(cloud) != 1 or cloud[0]['type'] != 'bind' or cloud[0]['source'] != CLOUDINARY_SOURCE
+                or not cloud[0].get('read_only') or app['environment'].get('MEDIA_CLOUDINARY_URL_FILE') != CLOUDINARY_TARGET
+                or app['environment'].get('MEDIA_CLOUDINARY_NAMESPACE') != 'cac-payload-v1'
+                or app['environment'].get('MEDIA_CLOUDINARY_ALLOW_LOCAL') != '0'):
+            raise RuntimeError('Unexpected CAC Cloudinary storage configuration')
+    volume = config['volumes'][media[0]['source']]['name']
     if volume != 'cac-main_cac_main_media':
         raise RuntimeError('CAC media volume mismatch')
     for name in ['cac-main_cac_main_db_data', 'cac-main_cac_main_media']:
@@ -81,10 +99,12 @@ def preview(command, env, sha):
                 if '\n' in str(value) or '\r' in str(value):
                     raise RuntimeError('Multiline preview environment is unsupported')
                 output.write(f'{key}={value}\n')
+        mount = (f'type=bind,source={CLOUDINARY_SOURCE},target={CLOUDINARY_TARGET},readonly'
+                 if values.get('MEDIA_CLOUDINARY_URL_FILE')
+                 else 'type=volume,source=cac-main_cac_main_media,target=/app/public/media,readonly')
         call(['docker', 'run', '-d', '--name', name, '--network', 'cac-main_default',
               '--label', 'traefik.enable=false', '--publish', '127.0.0.1:13200:3000',
-              '--env-file', str(path), '--mount',
-              'type=volume,source=cac-main_cac_main_media,target=/app/public/media,readonly',
+              '--env-file', str(path), '--mount', mount,
               f'cac-main-app:{sha}'], True)
         created = True
         routes = ['/en', '/fr', '/ar', '/images/cac-logo-original.png', '/admin']
@@ -104,7 +124,17 @@ def preview(command, env, sha):
                 time.sleep(2)
             else:
                 raise RuntimeError(f'CAC preview failed for {route}; live app not switched')
-        print('CAC preview passed: FR/EN/AR, linked projects, original logo and admin; media mounted read-only')
+        if values.get('MEDIA_CLOUDINARY_URL_FILE'):
+            query = urlencode({'where[mimeType][contains]': 'image', 'limit': '1'})
+            with urlopen('http://127.0.0.1:13200/api/media?' + query, timeout=15) as response:
+                docs = json.load(response)['docs']
+            filename = docs[0]['filename'] if docs else None
+            if not filename or '/' in filename or '\\' in filename:
+                raise RuntimeError('CAC preview could not select a Cloudinary canary')
+            with urlopen('http://127.0.0.1:13200/api/media/file/' + quote(filename), timeout=15) as response:
+                if response.status != 200 or not response.headers.get_content_type().startswith('image/') or not response.read(1):
+                    raise RuntimeError('CAC preview did not serve a Cloudinary image with no media volume')
+        print('CAC preview passed: FR/EN/AR, linked projects, original logo, admin, and configured image storage')
     finally:
         if created:
             call(['docker', 'rm', '-f', name], True)
@@ -142,9 +172,10 @@ def main():
         raise RuntimeError('Unexpected deployment working directory')
     if mode == 'deploy':
         call(command + ['build', 'app'], env=env)
-        preview(command, env, sha)
     else:
         call(['docker', 'image', 'inspect', f'cac-main-app:{sha}'], True)
+    if mode == 'deploy' or CLOUDINARY_CONFIG.is_file():
+        preview(command, env, sha)
     call(command + ['up', '-d', '--no-deps', '--no-build', '--pull', 'never', 'app'], env=env)
     wait_healthy(sha)
     print(f'CAC app-only {mode}: {sha}')

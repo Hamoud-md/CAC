@@ -4,7 +4,7 @@ import { readdir } from 'node:fs/promises'
 import { getPayload } from 'payload'
 import sharp from 'sharp'
 import config from '../src/payload.config'
-import { serveCloudinaryMedia } from '../src/utilities/cloudinaryMedia'
+import { cloudinaryMediaAdapter, serveCloudinaryMedia, uploadCloudinaryImage } from '../src/utilities/cloudinaryMedia'
 
 assert.match(process.env.MEDIA_CLOUDINARY_NAMESPACE ?? '', /^(mbi|cac)-disposable-[a-f0-9]+$/)
 assert.match(process.env.DATABASE_URL ?? '', /^file:/)
@@ -54,6 +54,31 @@ try {
   assert.deepEqual(await localImages(), before)
   await payload.delete({ collection: 'media', id: doc.id, context })
   docs.pop()
+  if (process.argv.includes('--large')) {
+    const filename = 'disposable-large.png'
+    const media = payload.collections.media.config
+    const req = { payload } as Parameters<ReturnType<typeof cloudinaryMediaAdapter>['handleDelete']>[0]['req']
+    const adapter = cloudinaryMediaAdapter({ collection: media })
+    const full = await sharp(randomBytes(2000 * 2000 * 3), { raw: { width: 2000, height: 2000, channels: 3 } }).png().toBuffer()
+    assert.ok(full.length > 10 * 1024 * 1024)
+    try {
+      await uploadCloudinaryImage(filename, full)
+      const head = await serveCloudinaryMedia(request('HEAD'), filename)
+      assert.equal(head.status, 200)
+      assert.equal(Number(head.headers.get('content-length')), full.length)
+      const body = await serveCloudinaryMedia(request(), filename)
+      assert.deepEqual(Buffer.from(await body.arrayBuffer()), full)
+      const start = 8 * 1024 * 1024 - 32
+      const end = start + 96
+      const partial = await serveCloudinaryMedia(request('GET', { Range: `bytes=${start}-${end}` }), filename)
+      assert.equal(partial.status, 206)
+      assert.deepEqual(Buffer.from(await partial.arrayBuffer()), full.subarray(start, end + 1))
+      assert.deepEqual(await localImages(), before)
+      console.log('Verified large upload and range across Cloudinary objects with no local image writes')
+    } finally {
+      await adapter.handleDelete({ collection: media, filename, doc: { id: 'canary' }, req })
+    }
+  }
   console.log('Verified Payload create, read, HEAD, range, replacement, delete and no local image writes')
 } finally {
   for (const id of docs) await payload.delete({ collection: 'media', id, context })
