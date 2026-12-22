@@ -1,4 +1,5 @@
 import { postgresAdapter } from '@payloadcms/db-postgres'
+import { cloudStoragePlugin } from '@payloadcms/plugin-cloud-storage'
 import { sqliteAdapter } from '@payloadcms/db-sqlite'
 import { fr } from '@payloadcms/translations/languages/fr'
 import { ar } from '@payloadcms/translations/languages/ar'
@@ -20,6 +21,7 @@ import { Homepage } from './globals/Homepage/config'
 import { plugins } from './plugins'
 import { defaultLexical } from '@/fields/defaultLexical'
 import { getServerSideURL } from './utilities/getURL'
+import { cloudinaryMediaAdapter, cloudinaryMediaEnabled } from './utilities/cloudinaryMedia'
 
 const filename = fileURLToPath(import.meta.url)
 const dirname = path.dirname(filename)
@@ -106,7 +108,9 @@ export default buildConfig({
   collections: [Pages, ServiceCategories, Services, Projects, Advertisements, Media, Users],
   cors: [getServerSideURL()].filter(Boolean),
   globals: [SiteSettings, Homepage],
-  plugins,
+  plugins: cloudinaryMediaEnabled() ? [...plugins, cloudStoragePlugin({ collections: {
+    media: { adapter: cloudinaryMediaAdapter },
+  } })] : plugins,
   secret: process.env.PAYLOAD_SECRET,
   sharp,
   typescript: {

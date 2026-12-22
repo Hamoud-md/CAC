@@ -41,7 +41,7 @@ function safeFilename(raw: string): string | null {
   return filename
 }
 
-function parseRange(value: string, size: number): { start: number; end: number } | null {
+export function parseRange(value: string, size: number): { start: number; end: number } | null {
   const match = /^bytes=(\d*)-(\d*)$/.exec(value.trim())
   if (!match || (!match[1] && !match[2]) || size === 0) return null
 
@@ -98,6 +98,37 @@ function streamFile(
   })
 }
 
+/** Strong validator from size + mtime (same scheme as nginx); changes whenever the file is replaced. */
+function entityTag(size: number, mtimeMs: number): string {
+  return `"${size.toString(16)}-${Math.floor(mtimeMs).toString(16)}"`
+}
+
+function matchesEtag(header: string, etag: string): boolean {
+  return header
+    .split(',')
+    .map((tag) => tag.trim().replace(/^W\//, ''))
+    .some((tag) => tag === '*' || tag === etag)
+}
+
+/** RFC 9110 §13.1: If-None-Match takes precedence; If-Modified-Since is used only without it. */
+function isNotModified(request: Request, etag: string, mtimeMs: number): boolean {
+  const ifNoneMatch = request.headers.get('if-none-match')
+  if (ifNoneMatch) return matchesEtag(ifNoneMatch, etag)
+
+  const ifModifiedSince = request.headers.get('if-modified-since')
+  if (!ifModifiedSince) return false
+  const since = Date.parse(ifModifiedSince)
+  return Number.isFinite(since) && Math.floor(mtimeMs / 1000) * 1000 <= since
+}
+
+/** If-Range (RFC 9110 §13.1.5): honor Range only when the validator still matches the file. */
+function rangeStillValid(request: Request, etag: string, lastModified: string): boolean {
+  const ifRange = request.headers.get('if-range')?.trim()
+  if (!ifRange) return true
+  if (ifRange.startsWith('"')) return ifRange === etag
+  return ifRange === lastModified
+}
+
 /** Read an uploaded file at request time rather than relying on Next's public-file index. */
 export async function serveMediaFile(
   request: Request,
@@ -139,7 +170,21 @@ export async function serveMediaFile(
     if (mimeType === 'image/svg+xml') headers.set('Content-Security-Policy', "script-src 'none'")
     if (mimeType === 'application/octet-stream') headers.set('Content-Disposition', 'attachment')
 
-    const rangeHeader = request.method === 'GET' ? request.headers.get('range') : null
+    // Validators let browsers revalidate after max-age with a bodyless 304
+    // instead of downloading the whole file (videos are many megabytes).
+    const etag = entityTag(fileStats.size, fileStats.mtimeMs)
+    const lastModified = new Date(fileStats.mtimeMs).toUTCString()
+    headers.set('ETag', etag)
+    headers.set('Last-Modified', lastModified)
+    if (isNotModified(request, etag, fileStats.mtimeMs)) {
+      headers.delete('Accept-Ranges')
+      return new Response(null, { status: 304, headers })
+    }
+
+    const rangeHeader =
+      request.method === 'GET' && rangeStillValid(request, etag, lastModified)
+        ? request.headers.get('range')
+        : null
     const range = rangeHeader ? parseRange(rangeHeader, fileStats.size) : null
     if (rangeHeader && !range) {
       headers.set('Content-Range', `bytes */${fileStats.size}`)

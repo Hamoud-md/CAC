@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url'
 import { anyone } from '../access/anyone'
 import { isStaff } from '../access/roles'
 import { revalidateMedia, revalidateMediaDelete } from './Media/hooks/revalidateMedia'
+import { cloudinaryMediaEnabled, isCloudinaryImage, uniqueCloudinaryImageName } from '../utilities/cloudinaryMedia'
 
 const filename = fileURLToPath(import.meta.url)
 const dirname = path.dirname(filename)
@@ -80,6 +81,13 @@ export const Media: CollectionConfig = {
     },
   ],
   hooks: {
+    beforeOperation: [({ args, req, operation }) => {
+      if ((operation === 'create' || operation === 'update') && cloudinaryMediaEnabled() &&
+          req.file && isCloudinaryImage(req.file.name)) {
+        req.file.name = uniqueCloudinaryImageName(req.file.name)
+      }
+      return args
+    }],
     beforeDelete: [protectReferencedContent],
     afterChange: [revalidateMedia],
     afterDelete: [revalidateMediaDelete],

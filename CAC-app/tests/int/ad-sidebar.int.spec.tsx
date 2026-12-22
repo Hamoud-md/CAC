@@ -63,8 +63,12 @@ it('keeps the real public sidebar beside content, mirrored in AR, with exclusive
   try {
     const page = await browser.newPage()
     const image = await readFile('scripts/assets/ad-house-1.png')
+    const fixtureOrigin = 'http://sidebar.test/'
+    let documentHtml = ''
     await page.route('**/*', async (route) => {
-      if (route.request().resourceType() === 'image') {
+      if (route.request().isNavigationRequest() && route.request().url() === fixtureOrigin) {
+        await route.fulfill({ contentType: 'text/html; charset=utf-8', body: documentHtml })
+      } else if (route.request().resourceType() === 'image') {
         await route.fulfill({ contentType: 'image/png', body: image })
       } else await route.abort()
     })
@@ -72,9 +76,10 @@ it('keeps the real public sidebar beside content, mirrored in AR, with exclusive
       const params = Promise.resolve({ locale })
       const home = await resolveServer(await HomePage({ params }))
       const html = renderToStaticMarkup(await resolveServer(await Layout({ params, children: home })))
+      documentHtml = html.replace('</head>', `<style>${css.css}</style></head>`)
       for (const width of [320, 390, 768, 1023, 1024, 1440]) {
         await page.setViewportSize({ width, height: 1000 })
-        await page.setContent(html.replace('</head>', `<base href="http://sidebar.test"><style>${css.css}</style></head>`))
+        await page.goto(fixtureOrigin)
         await page.locator('a[aria-label="Creative 1"]:visible img').evaluate((img) => (img as HTMLImageElement).decode())
         const sidebar = page.locator('.cac-ad-sidebar')
         expect(await sidebar.getAttribute('aria-label')).toBe(ui[locale].advertisement)

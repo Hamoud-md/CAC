@@ -1,0 +1,13 @@
+services:
+  app:
+    environment:
+      MEDIA_CLOUDINARY_URL_FILE: /run/secrets/cac-cloudinary-url
+      MEDIA_CLOUDINARY_NAMESPACE: cac-payload-v1
+      MEDIA_CLOUDINARY_ALLOW_LOCAL: '0'
+    volumes:
+      - type: bind
+        source: /etc/cac-deploy/cloudinary-url
+        target: /run/secrets/cac-cloudinary-url
+        read_only: true
+        bind:
+          create_host_path: false
